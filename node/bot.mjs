@@ -3,7 +3,8 @@
 // Strategy, designed for MPPM(gamma=10), which punishes variance far more
 // than it rewards raw return:
 //   * Three liquid perpetuals (BTC/ETH/SOL), long or short.
-//   * Signal: hourly EMA(12) vs EMA(48) trend, confirmed by 24h return sign.
+//   * Signal: 4h EMA(25) vs EMA(100) trend (~1-4 week momentum, the
+//     evidence sweet spot), confirmed by 7d return sign. Daily rebalance.
 //     No signal agreement -> flat. This keeps the bot out of chop.
 //   * Sizing: volatility-scaled. Target gross exposure <= 18% of equity,
 //     per coin <= 8%, scaled down when realized hourly vol is high.
@@ -23,9 +24,11 @@ import { pathToFileURL } from "node:url";
 
 const API = (process.env.PREDICTED_API_URL || "https://api.predicted.gg").replace(/\/+$/, "");
 const COINS = ["BTC", "ETH", "SOL"];
-const GROSS_CAP = 0.18;
-const PER_COIN_CAP = 0.08;
-const REBALANCE_BAND = 0.015; // 1.5% of equity; smaller drifts are not worth the fees
+const GROSS_CAP = 0.15;
+const PER_COIN_CAP = 0.07;
+const VOL_TARGET = 0.30; // per-coin ann. vol budget; 3 correlated coins at
+// ~7% gross give ~9% portfolio vol, the MPPM gamma=10 optimum (Sharpe/10)
+const REBALANCE_BAND = 0.008; // 0.8% of equity; smaller drifts are not worth the fees
 
 async function api(path, key, init = {}) {
   const res = await fetch(API + path, {
@@ -55,17 +58,20 @@ export function realizedVol(closes) {
 
 /** Signed target fraction of equity for one coin, before gross-cap scaling. */
 export function coinTarget(closes) {
-  if (closes.length < 60) return 0;
-  const fast = ema(closes, 12);
-  const slow = ema(closes, 48);
+  // closes are 4h bars; EMA25/100 spans ~4 days vs ~17 days.
+  if (closes.length < 120) return 0;
+  const fast = ema(closes, 25);
+  const slow = ema(closes, 100);
   const trend = (fast - slow) / slow;
-  const ret24 = closes.at(-1) / closes.at(-25) - 1;
-  // Require trend and 24h return to agree, with a dead zone for chop.
-  if (Math.abs(trend) < 0.0015 || Math.sign(trend) !== Math.sign(ret24)) return 0;
-  const vol = realizedVol(closes); // hourly
-  // Reference hourly vol ~0.35%; scale size down as vol rises, never up past 1.
-  const volScale = Math.min(1, 0.0035 / Math.max(vol, 0.001));
-  const strength = Math.min(1, Math.abs(trend) / 0.01);
+  const ret7d = closes.at(-1) / closes.at(-43) - 1;
+  // Require trend and 7d return to agree, with a dead zone for chop.
+  if (Math.abs(trend) < 0.004 || Math.sign(trend) !== Math.sign(ret7d)) return 0;
+  const vol4h = realizedVol(closes);
+  const volAnn = vol4h * Math.sqrt(6 * 365);
+  // Volatility targeting: size so this coin contributes ~VOL_TARGET/3,
+  // capped; only shrink in high vol, never lever up in quiet markets.
+  const volScale = Math.min(1, VOL_TARGET / Math.max(volAnn, 0.2));
+  const strength = Math.min(1, Math.abs(trend) / 0.03);
   return Math.sign(trend) * PER_COIN_CAP * strength * volScale;
 }
 
@@ -77,7 +83,7 @@ export function scaleToGross(targets) {
 
 async function hourlyCloses(coin) {
   const end = Date.now();
-  const start = end - 96 * 3600_000;
+  const start = end - 45 * 24 * 3600_000;
   let lastErr;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
@@ -85,7 +91,7 @@ async function hourlyCloses(coin) {
         method: "POST",
         signal: AbortSignal.timeout(20_000),
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ type: "candleSnapshot", req: { coin, interval: "1h", startTime: start, endTime: end } }),
+        body: JSON.stringify({ type: "candleSnapshot", req: { coin, interval: "4h", startTime: start, endTime: end } }),
       });
       if (!res.ok) throw new Error(`Hyperliquid HTTP ${res.status}`);
       const candles = await res.json();
@@ -112,13 +118,29 @@ async function main() {
   const drawdown = equity / startCash - 1;
   const riskScale = drawdown <= -0.06 ? 0 : drawdown <= -0.03 ? 0.5 : 1;
 
+  // Funding is a real cost: when longs pay >0.05%/8h, discount long targets.
+  const funding = new Map();
+  try {
+    const res = await fetch("https://api.hyperliquid.xyz/info", {
+      method: "POST", signal: AbortSignal.timeout(15_000),
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ type: "metaAndAssetCtxs" }),
+    });
+    const [meta, ctxs] = await res.json();
+    meta.universe.forEach((u, i) => funding.set(u.name, Number(ctxs[i]?.funding) || 0));
+  } catch { /* funding unknown: trade without the discount */ }
+
   const positions = new Map((posList.items ?? []).map((p) => [String(p.symbol), p]));
   const rawTargets = [];
   const prices = new Map();
   for (const coin of COINS) {
     const closes = await hourlyCloses(coin);
     prices.set(coin, closes.at(-1));
-    rawTargets.push(coinTarget(closes) * riskScale);
+    let target = coinTarget(closes) * riskScale;
+    const fund8h = (funding.get(coin) || 0) * 8;
+    if (target > 0 && fund8h > 0.0005) target *= 0.5;
+    if (target < 0 && fund8h < -0.0005) target *= 0.5;
+    rawTargets.push(target);
   }
   const targets = scaleToGross(rawTargets);
   let seq = Math.floor(Date.now() / 1000);
@@ -160,9 +182,9 @@ async function main() {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   if (process.argv.includes("--selftest")) {
-    const up = Array.from({ length: 96 }, (_, i) => 100 * Math.exp(0.001 * i));
-    const flat = Array.from({ length: 96 }, () => 100);
-    const down = Array.from({ length: 96 }, (_, i) => 100 * Math.exp(-0.001 * i));
+    const up = Array.from({ length: 270 }, (_, i) => 100 * Math.exp(0.001 * i));
+    const flat = Array.from({ length: 270 }, () => 100);
+    const down = Array.from({ length: 270 }, (_, i) => 100 * Math.exp(-0.001 * i));
     console.log("up", coinTarget(up), "flat", coinTarget(flat), "down", coinTarget(down));
     console.log("gross", scaleToGross([0.08, 0.08, 0.08]));
     if (!(coinTarget(up) > 0 && coinTarget(flat) === 0 && coinTarget(down) < 0)) process.exit(1);
