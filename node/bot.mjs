@@ -25,7 +25,7 @@ const API = (process.env.PREDICTED_API_URL || "https://api.predicted.gg").replac
 const COINS = ["BTC", "ETH", "SOL"];
 const GROSS_CAP = 0.18;
 const PER_COIN_CAP = 0.08;
-const REBALANCE_BAND = 0.015;
+const REBALANCE_BAND = 0.015; // 1.5% of equity; smaller drifts are not worth the fees
 
 async function api(path, key, init = {}) {
   const res = await fetch(API + path, {
@@ -78,15 +78,24 @@ export function scaleToGross(targets) {
 async function hourlyCloses(coin) {
   const end = Date.now();
   const start = end - 96 * 3600_000;
-  const res = await fetch("https://api.hyperliquid.xyz/info", {
-    method: "POST",
-    signal: AbortSignal.timeout(20_000),
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ type: "candleSnapshot", req: { coin, interval: "1h", startTime: start, endTime: end } }),
-  });
-  if (!res.ok) throw new Error(`Hyperliquid HTTP ${res.status}`);
-  const candles = await res.json();
-  return candles.map((c) => Number(c.c)).filter((v) => Number.isFinite(v) && v > 0);
+  let lastErr;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const res = await fetch("https://api.hyperliquid.xyz/info", {
+        method: "POST",
+        signal: AbortSignal.timeout(20_000),
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ type: "candleSnapshot", req: { coin, interval: "1h", startTime: start, endTime: end } }),
+      });
+      if (!res.ok) throw new Error(`Hyperliquid HTTP ${res.status}`);
+      const candles = await res.json();
+      return candles.map((c) => Number(c.c)).filter((v) => Number.isFinite(v) && v > 0);
+    } catch (err) {
+      lastErr = err;
+      await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+    }
+  }
+  throw lastErr;
 }
 
 async function main() {
